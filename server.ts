@@ -7,6 +7,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { FastExportSettings, renderFastAsciiMp4 } from './serverAsciiExport.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -79,6 +80,55 @@ setInterval(() => {
 function validateSessionId(raw: string): ExportSession | null {
   if (!/^[a-f0-9]{24}$/.test(raw)) return null;
   return exportSessions.get(raw) ?? null;
+}
+
+interface FastExportJob {
+  id: string;
+  dir: string;
+  outputPath: string;
+  downloadName: string;
+  progress: number;
+  status: string;
+  state: 'running' | 'done' | 'error' | 'cancelled';
+  error: string | null;
+  cancelled: boolean;
+  createdAt: number;
+  result?: {
+    downloadUrl: string;
+    filename: string;
+    sizeBytes: number;
+    frames: number;
+    durationSec: number;
+    hasAudio: boolean;
+  };
+}
+
+const fastJobs = new Map<string, FastExportJob>();
+
+function cleanupFastJob(jobId: string): void {
+  const job = fastJobs.get(jobId);
+  if (!job) return;
+  job.cancelled = true;
+  fastJobs.delete(jobId);
+  try {
+    fs.rmSync(job.dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+setInterval(() => {
+  const cutoff = Date.now() - 20 * 60 * 1000;
+  for (const [id, job] of fastJobs.entries()) {
+    if (job.createdAt < cutoff) {
+      cleanupFastJob(id);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
+function validateFastJob(raw: string): FastExportJob | null {
+  if (!/^[a-f0-9]{24}$/.test(raw)) return null;
+  return fastJobs.get(raw) ?? null;
 }
 
 async function startServer() {
@@ -444,6 +494,174 @@ async function startServer() {
   // 6. Cancel & clean up
   app.post('/api/export/:sessionId/cancel', (req, res) => {
     cleanupSession(req.params.sessionId);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // FAST SERVER-SIDE ASCII MP4 EXPORT (seconds, zero frame upload lag!)
+  // =========================================================================
+  const startFastJob = (
+    sourceVideoPath: string | ((dir: string) => string),
+    settings: FastExportSettings,
+    includeAudio: boolean
+  ) => {
+    const id = crypto.randomBytes(12).toString('hex');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `her-eyes-fast-${id}-`));
+    const outputPath = path.join(dir, 'her_eyes_ascii.mp4');
+    const downloadName = includeAudio ? 'her_eyes_ascii.mp4' : 'her_eyes_ascii_silent.mp4';
+
+    const resolvedSource =
+      typeof sourceVideoPath === 'function' ? sourceVideoPath(dir) : sourceVideoPath;
+
+    const job: FastExportJob = {
+      id,
+      dir,
+      outputPath,
+      downloadName,
+      progress: 0.02,
+      status: 'Starting fast encoder...',
+      state: 'running',
+      error: null,
+      cancelled: false,
+      createdAt: Date.now(),
+    };
+    fastJobs.set(id, job);
+
+    renderFastAsciiMp4({
+      sourceVideoPath: resolvedSource,
+      tmpDir: dir,
+      outputPath,
+      settings,
+      includeAudio,
+      isCancelled: () => job.cancelled,
+      onProgress: (p, msg) => {
+        job.progress = p;
+        job.status = msg;
+      },
+    })
+      .then((res) => {
+        if (job.cancelled) return;
+        job.progress = 1;
+        job.status = 'Ready to download';
+        job.state = 'done';
+        job.result = {
+          downloadUrl: `/api/export/fast/${id}/download`,
+          filename: downloadName,
+          sizeBytes: res.sizeBytes,
+          frames: res.frames,
+          durationSec: res.durationSec,
+          hasAudio: res.hasAudio,
+        };
+      })
+      .catch((err) => {
+        if (job.cancelled) {
+          job.state = 'cancelled';
+          return;
+        }
+        job.state = 'error';
+        job.error = err instanceof Error ? err.message : 'Fast export failed.';
+      });
+
+    return job;
+  };
+
+  app.post('/api/export/fast/start', (req, res) => {
+    if (!fs.existsSync(DEFAULT_SOURCE_VIDEO)) {
+      res.status(404).json({ error: 'Source video not found on server.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { settings?: FastExportSettings; includeAudio?: boolean };
+    if (!body.settings) {
+      res.status(400).json({ error: 'Missing export settings.' });
+      return;
+    }
+    const job = startFastJob(DEFAULT_SOURCE_VIDEO, body.settings, Boolean(body.includeAudio));
+    res.json({ jobId: job.id });
+  });
+
+  app.post(
+    '/api/export/fast/start-custom',
+    express.raw({ type: ['video/*', 'application/octet-stream'], limit: '120mb' }),
+    (req, res) => {
+      const raw = req.body as Buffer;
+      if (!Buffer.isBuffer(raw) || raw.length < 1024) {
+        res.status(400).json({ error: 'Invalid uploaded video.' });
+        return;
+      }
+      let settings: FastExportSettings;
+      try {
+        settings = JSON.parse(String(req.query.settings || '{}')) as FastExportSettings;
+      } catch {
+        res.status(400).json({ error: 'Invalid export settings JSON.' });
+        return;
+      }
+      const includeAudio = req.query.audio === 'true';
+      const job = startFastJob(
+        (dir: string) => {
+          const customPath = path.join(dir, 'custom_source.mp4');
+          fs.writeFileSync(customPath, raw);
+          return customPath;
+        },
+        settings,
+        includeAudio
+      );
+      res.json({ jobId: job.id });
+    }
+  );
+
+  app.get('/api/export/fast/:jobId/status', (req, res) => {
+    const job = validateFastJob(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Export job not found.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      state: job.state,
+      progress: job.progress,
+      status: job.status,
+      error: job.error,
+      result: job.result ?? null,
+    });
+  });
+
+  app.get('/api/export/fast/:jobId/download', (req, res) => {
+    const job = validateFastJob(req.params.jobId);
+    if (!job || job.state !== 'done' || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: 'Exported video not found or expired.' });
+      return;
+    }
+
+    const stat = fs.statSync(job.outputPath);
+    const isAttachment = req.query.dl === '1';
+
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    if (isAttachment) {
+      res.setHeader('Content-Disposition', `attachment; filename="${job.downloadName}"`);
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const match = /bytes=(\d+)-(\d*)/.exec(range);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(stat.size - 1, parseInt(match[2], 10)) : stat.size - 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(job.outputPath, { start, end }).pipe(res);
+        return;
+      }
+    }
+
+    res.setHeader('Content-Length', String(stat.size));
+    fs.createReadStream(job.outputPath).pipe(res);
+  });
+
+  app.post('/api/export/fast/:jobId/cancel', (req, res) => {
+    cleanupFastJob(req.params.jobId);
     res.json({ ok: true });
   });
 

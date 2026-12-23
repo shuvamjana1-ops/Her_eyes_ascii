@@ -82,7 +82,7 @@ export const DEFAULT_SETTINGS: AsciiSettings = {
   edgeBoost: 0.24,
   showIntro: true,
   showOutro: true,
-  exportPreset: '1080p',
+  exportPreset: '720p',
 };
 
 export const INTRO_LINE = 'Somewhere in this universe...';

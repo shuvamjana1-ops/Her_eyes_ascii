@@ -9,7 +9,6 @@ import {
   Pause,
   Play,
   RotateCcw,
-  RotateCw,
   Sparkles,
   Volume2,
   VolumeX,
@@ -56,12 +55,6 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [cinemaPhase, setCinemaPhase] = useState<CinemaPhase>('idle');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isTheaterMode, setIsTheaterMode] = useState(false);
-  const [isPortraitPhone, setIsPortraitPhone] = useState(() =>
-    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth && window.innerWidth < 900 : false
-  );
-  const [forceRotateLandscape, setForceRotateLandscape] = useState(true);
-  const [showTheaterControls, setShowTheaterControls] = useState(true);
   const [gridInfo, setGridInfo] = useState<{ cols: number; rows: number }>({ cols: 124, rows: 32 });
   const [videoReady, setVideoReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -81,7 +74,6 @@ export default function App() {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<WebAsciiEyeEngine | null>(null);
   const exportAbortRef = useRef<boolean>(false);
-  const hideControlsTimerRef = useRef<number | null>(null);
 
   const settingsRef = useRef(settings);
   const viewModeRef = useRef(viewMode);
@@ -89,9 +81,6 @@ export default function App() {
   const cinemaPhaseRef = useRef<CinemaPhase>('idle');
   const phaseStartMsRef = useRef<number>(0);
   const cinemaModeActiveRef = useRef<boolean>(false);
-
-  const activeTheater = isFullscreen || isTheaterMode;
-  const shouldRotateLandscape = activeTheater && isPortraitPhone && forceRotateLandscape;
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -113,16 +102,16 @@ export default function App() {
     };
   }, []);
 
-  // Keep canvas crisp at devicePixelRatio using local layout dimensions
-  // (clientWidth/clientHeight stays accurate even when CSS-rotated 90° for landscape!)
+  // Keep canvas crisp at devicePixelRatio
   const resizeCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     const container = stageContainerRef.current;
     if (!canvas || !container) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(320, Math.floor(container.clientWidth));
-    const h = Math.max(200, Math.floor(container.clientHeight));
+    const rect = container.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
 
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
@@ -132,126 +121,20 @@ export default function App() {
 
   useEffect(() => {
     resizeCanvas();
-    const id = window.requestAnimationFrame(resizeCanvas);
     const ro = new ResizeObserver(resizeCanvas);
     if (stageContainerRef.current) ro.observe(stageContainerRef.current);
-    const onResize = () => {
-      setIsPortraitPhone(window.innerHeight > window.innerWidth && window.innerWidth < 900);
-      resizeCanvas();
-    };
-    window.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', onResize);
+    window.addEventListener('resize', resizeCanvas);
     return () => {
-      window.cancelAnimationFrame(id);
       ro.disconnect();
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('orientationchange', onResize);
+      window.removeEventListener('resize', resizeCanvas);
     };
-  }, [resizeCanvas, viewMode, activeTheater, shouldRotateLandscape]);
+  }, [resizeCanvas, viewMode, isFullscreen]);
 
-  const revealTheaterControls = useCallback(() => {
-    setShowTheaterControls(true);
-    if (hideControlsTimerRef.current) {
-      window.clearTimeout(hideControlsTimerRef.current);
-    }
-    hideControlsTimerRef.current = window.setTimeout(() => {
-      setShowTheaterControls(false);
-    }, 2800);
-  }, []);
-
-  const unlockOrientationSafe = useCallback(() => {
-    try {
-      const orientation = screen.orientation as ScreenOrientation & { unlock?: () => void };
-      if (orientation && typeof orientation.unlock === 'function') {
-        orientation.unlock();
-      }
-    } catch {
-      // ignore if unsupported
-    }
-  }, []);
-
-  const exitLandscapeFullscreen = useCallback(async () => {
-    setIsTheaterMode(false);
-    setForceRotateLandscape(true);
-    if (hideControlsTimerRef.current) {
-      window.clearTimeout(hideControlsTimerRef.current);
-      hideControlsTimerRef.current = null;
-    }
-    unlockOrientationSafe();
-    if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => {});
-    }
-  }, [unlockOrientationSafe]);
-
-  const enterLandscapeFullscreen = useCallback(async () => {
-    setIsTheaterMode(true);
-    setForceRotateLandscape(true);
-    revealTheaterControls();
-
-    const el = stageContainerRef.current;
-    if (el && !document.fullscreenElement && typeof el.requestFullscreen === 'function') {
-      try {
-        await el.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
-      } catch {
-        // Fallback to fixed CSS landscape theater (e.g. iOS Safari / restricted iframe)
-      }
-    }
-
-    // Attempt OS-level hardware landscape lock where supported (Android Chrome / Edge)
-    try {
-      const orientation = screen.orientation as ScreenOrientation & {
-        lock?: (mode: 'landscape') => Promise<void>;
-      };
-      if (orientation && typeof orientation.lock === 'function') {
-        await orientation.lock('landscape');
-      }
-    } catch {
-      // Portrait phones without orientation.lock automatically use 90° CSS landscape theater
-    }
-  }, [revealTheaterControls]);
-
-  // Track native fullscreen changes, lock body scroll in theater mode, and support Escape key
+  // Track native fullscreen changes
   useEffect(() => {
-    let wasNativeFs = Boolean(document.fullscreenElement);
-    const onFsChange = () => {
-      const fsActive = Boolean(document.fullscreenElement);
-      setIsFullscreen(fsActive);
-      if (wasNativeFs && !fsActive) {
-        setIsTheaterMode(false);
-        setForceRotateLandscape(true);
-        unlockOrientationSafe();
-      }
-      wasNativeFs = fsActive;
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && (isTheaterMode || document.fullscreenElement)) {
-        exitLandscapeFullscreen();
-      }
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFsChange);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [isTheaterMode, exitLandscapeFullscreen, unlockOrientationSafe]);
-
-  useEffect(() => {
-    if (activeTheater) {
-      const prevOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = prevOverflow;
-      };
-    }
-  }, [activeTheater]);
-
-  useEffect(() => {
-    return () => {
-      if (hideControlsTimerRef.current) {
-        window.clearTimeout(hideControlsTimerRef.current);
-      }
-    };
+    const handler = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', handler);
+    return () => document.removeEventListener('fullscreenchange', handler);
   }, []);
 
   // Continuous rendering loop synced to untouched source video
@@ -468,7 +351,7 @@ export default function App() {
       setIsPlaying(true);
     }
 
-    await enterLandscapeFullscreen();
+    stageContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
   const handleToggleMute = () => {
@@ -491,10 +374,12 @@ export default function App() {
   };
 
   const handleToggleFullscreen = async () => {
-    if (activeTheater) {
-      await exitLandscapeFullscreen();
+    const el = stageContainerRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) {
+      await el.requestFullscreen().catch(() => {});
     } else {
-      await enterLandscapeFullscreen();
+      await document.exitFullscreen().catch(() => {});
     }
   };
 
@@ -743,40 +628,19 @@ export default function App() {
                 </div>
               )}
 
-              {/* Placeholder preserving layout height when stage pops into fixed landscape theater */}
-              {activeTheater && (
-                <div
-                  className={`bg-black rounded-2xl border border-zinc-900 ${
-                    viewMode === 'side-by-side'
-                      ? 'aspect-[16/9] md:aspect-[2.16/1]'
-                      : 'aspect-[16/10] sm:aspect-[19/9] lg:aspect-[2.16/1] lg:min-h-[300px]'
-                  }`}
-                  aria-hidden="true"
-                />
-              )}
-
               <div
                 ref={stageContainerRef}
-                onClick={() => {
-                  if (activeTheater) revealTheaterControls();
-                }}
                 onPointerDown={(e) => {
-                  if (!activeTheater && viewMode === 'split') {
+                  if (viewMode === 'split') {
                     setDraggingSplit(true);
                     handleSplitPointer(e.clientX);
                   }
                 }}
-                className={`${
-                  activeTheater
-                    ? shouldRotateLandscape
-                      ? 'fixed top-1/2 left-1/2 z-[100] w-[100dvh] h-[100dvw] -translate-x-1/2 -translate-y-1/2 rotate-90 bg-black overflow-hidden touch-none'
-                      : 'fixed inset-0 z-[100] w-[100dvw] h-[100dvh] bg-black overflow-hidden'
-                    : `relative bg-black rounded-2xl overflow-hidden border border-zinc-800/80 ${
-                        viewMode === 'side-by-side'
-                          ? 'aspect-[16/9] md:aspect-[2.16/1]'
-                          : 'aspect-[16/10] sm:aspect-[19/9] lg:aspect-[2.16/1] lg:min-h-[300px]'
-                      }`
-                } ${!activeTheater && viewMode === 'split' ? 'cursor-ew-resize select-none touch-none' : ''}`}
+                className={`relative bg-black rounded-2xl overflow-hidden border border-zinc-800/80 ${
+                  viewMode === 'side-by-side'
+                    ? 'aspect-[16/9] md:aspect-[2.16/1]'
+                    : 'aspect-[16/10] sm:aspect-[19/9] lg:aspect-[2.16/1] lg:min-h-[300px]'
+                } ${viewMode === 'split' ? 'cursor-ew-resize select-none touch-none' : ''}`}
               >
                 <canvas
                   ref={canvasRef}
@@ -796,7 +660,7 @@ export default function App() {
                   </div>
                 )}
 
-                {!activeTheater && viewMode === 'split' && videoReady && (
+                {viewMode === 'split' && videoReady && (
                   <>
                     <span className="pointer-events-none absolute top-3 left-3 text-[11px] text-zinc-200 bg-black/70 px-2.5 py-1 rounded-md">
                       Original
@@ -807,105 +671,15 @@ export default function App() {
                   </>
                 )}
 
-                {/* Auto-fading Landscape Fullscreen Cinema Controls */}
-                {activeTheater && (
-                  <div
-                    className={`absolute inset-x-0 bottom-0 transition-opacity duration-300 ${
-                      showTheaterControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
-                    }`}
-                    onClick={(e) => e.stopPropagation()}
+                {isFullscreen && (
+                  <button
+                    type="button"
+                    onClick={handleToggleFullscreen}
+                    aria-label="Exit fullscreen"
+                    className="absolute top-4 right-4 p-2.5 rounded-xl bg-black/70 text-zinc-200 hover:text-white border border-zinc-700/70 transition-colors cursor-pointer"
                   >
-                    <div className="bg-gradient-to-t from-black/85 via-black/45 to-transparent px-5 pt-10 pb-4 flex flex-col gap-2.5">
-                      <div className="flex items-center gap-3">
-                        <span className="font-mono-code text-[11px] text-zinc-300 w-9 text-right shrink-0">
-                          {formatTime(currentTime)}
-                        </span>
-                        <input
-                          type="range"
-                          className="studio-range flex-1"
-                          min={0}
-                          max={Math.max(1, videoMeta.duration || 16.25)}
-                          step={0.03}
-                          value={Math.min(currentTime, videoMeta.duration || 16.25)}
-                          onChange={(e) => {
-                            revealTheaterControls();
-                            handleSeek(parseFloat(e.target.value));
-                          }}
-                          aria-label="Seek video timeline"
-                        />
-                        <span className="font-mono-code text-[11px] text-zinc-300 w-9 shrink-0">
-                          {formatTime(videoMeta.duration || 16.25)}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              revealTheaterControls();
-                              handlePlayPause();
-                            }}
-                            className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur-sm text-xs font-medium text-white cursor-pointer"
-                          >
-                            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-                            <span>{isPlaying ? 'Pause' : 'Play'}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              revealTheaterControls();
-                              handleReplay();
-                            }}
-                            aria-label="Replay"
-                            className="inline-flex items-center justify-center min-h-[42px] min-w-[42px] rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-sm text-white cursor-pointer"
-                          >
-                            <RotateCcw className="w-4 h-4" />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              revealTheaterControls();
-                              handleToggleMute();
-                            }}
-                            aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-                            className="inline-flex items-center justify-center min-h-[42px] min-w-[42px] rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-sm text-white cursor-pointer"
-                          >
-                            {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-rose-400" />}
-                          </button>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          {isPortraitPhone && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                revealTheaterControls();
-                                setForceRotateLandscape((v) => !v);
-                              }}
-                              aria-label="Toggle landscape rotation"
-                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-sm text-xs text-white cursor-pointer whitespace-nowrap"
-                            >
-                              <RotateCw className="w-3.5 h-3.5" />
-                              <span>{shouldRotateLandscape ? 'Portrait' : 'Landscape'}</span>
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={handleToggleFullscreen}
-                            aria-label="Exit fullscreen"
-                            className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3.5 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur-sm text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-                          >
-                            <Minimize2 className="w-4 h-4" />
-                            <span>Exit</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                    <Minimize2 className="w-4 h-4" />
+                  </button>
                 )}
               </div>
             </div>
