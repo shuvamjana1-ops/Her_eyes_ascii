@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -33,9 +34,56 @@ const ALLOWED_PYTHON_FILES = [
   'README.md',
 ];
 
+interface ExportSession {
+  id: string;
+  dir: string;
+  framesDir: string;
+  outputPath: string;
+  customAudioPath: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  includeAudio: boolean;
+  useDefaultSource: boolean;
+  introDelaySec: number;
+  expectedFrames: number;
+  frameCount: number;
+  createdAt: number;
+  finished: boolean;
+  downloadName: string;
+}
+
+const exportSessions = new Map<string, ExportSession>();
+
+function cleanupSession(sessionId: string): void {
+  const session = exportSessions.get(sessionId);
+  if (!session) return;
+  exportSessions.delete(sessionId);
+  try {
+    fs.rmSync(session.dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+// Periodically remove stale export sessions older than 20 minutes
+setInterval(() => {
+  const cutoff = Date.now() - 20 * 60 * 1000;
+  for (const [id, session] of exportSessions.entries()) {
+    if (session.createdAt < cutoff) {
+      cleanupSession(id);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
+function validateSessionId(raw: string): ExportSession | null {
+  if (!/^[a-f0-9]{24}$/.test(raw)) return null;
+  return exportSessions.get(raw) ?? null;
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   // Return exact verified contents of the HER_EYES Python project files
   app.get('/api/python-project', (_req, res) => {
@@ -87,99 +135,322 @@ async function startServer() {
     }
   });
 
-  // Transcode client-recorded canvas video stream to Android/Instagram-ready H.264 MP4
+  // 1. Start a deterministic frame-by-frame MP4 export session
+  app.post('/api/export/start', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const preset = body.preset === '720p' ? '720p' : '1080p';
+      const width = preset === '720p' ? 1280 : 1920;
+      const height = preset === '720p' ? 720 : 1080;
+      const rawFps = Number(body.fps);
+      const fps = Number.isFinite(rawFps) ? Math.max(15, Math.min(60, Math.round(rawFps))) : 30;
+      const includeAudio = Boolean(body.includeAudio);
+      const useDefaultSource = Boolean(body.useDefaultSource);
+      const rawDelay = Number(body.introDelaySec);
+      const introDelaySec = Number.isFinite(rawDelay) ? Math.max(0, Math.min(15, rawDelay)) : 0;
+      const rawExpected = Number(body.expectedFrames);
+      const expectedFrames = Number.isFinite(rawExpected) ? Math.max(1, Math.min(4500, Math.round(rawExpected))) : 600;
+
+      const id = crypto.randomBytes(12).toString('hex');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `her-eyes-${id}-`));
+      const framesDir = path.join(dir, 'frames');
+      fs.mkdirSync(framesDir, { recursive: true });
+
+      const session: ExportSession = {
+        id,
+        dir,
+        framesDir,
+        outputPath: path.join(dir, 'her_eyes_ascii.mp4'),
+        customAudioPath: null,
+        width,
+        height,
+        fps,
+        includeAudio,
+        useDefaultSource,
+        introDelaySec,
+        expectedFrames,
+        frameCount: 0,
+        createdAt: Date.now(),
+        finished: false,
+        downloadName: includeAudio ? 'her_eyes_ascii.mp4' : 'her_eyes_ascii_silent.mp4',
+      };
+
+      exportSessions.set(id, session);
+      res.json({ sessionId: id, width, height, fps });
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to create export session.' });
+    }
+  });
+
+  // 2. Upload optional custom source video solely for audio extraction
   app.post(
-    '/api/transcode-mp4',
-    express.raw({ type: ['video/*', 'application/octet-stream'], limit: '120mb' }),
-    async (req, res) => {
-      const rawBody = req.body as Buffer;
-      if (!rawBody || !Buffer.isBuffer(rawBody) || rawBody.length < 1024) {
-        res.status(400).json({ error: 'Invalid or empty video payload.' });
+    '/api/export/:sessionId/audio',
+    express.raw({ type: ['video/*', 'audio/*', 'application/octet-stream'], limit: '120mb' }),
+    (req, res) => {
+      const session = validateSessionId(req.params.sessionId);
+      if (!session) {
+        res.status(404).json({ error: 'Export session not found.' });
+        return;
+      }
+      const raw = req.body as Buffer;
+      if (!Buffer.isBuffer(raw) || raw.length === 0) {
+        res.status(400).json({ error: 'Empty audio source upload.' });
+        return;
+      }
+      const audioPath = path.join(session.dir, 'custom_source.bin');
+      fs.writeFileSync(audioPath, raw);
+      session.customAudioPath = audioPath;
+      res.json({ ok: true });
+    }
+  );
+
+  // 3. Upload a binary batch of sequential JPEG frames:
+  //    Layout: [uint32LE count] repeated count times: [uint32LE frameIndex][uint32LE byteLen][jpeg bytes]
+  app.post(
+    '/api/export/:sessionId/frames',
+    express.raw({ type: ['application/octet-stream'], limit: '40mb' }),
+    (req, res) => {
+      const session = validateSessionId(req.params.sessionId);
+      if (!session) {
+        res.status(404).json({ error: 'Export session not found.' });
         return;
       }
 
-      const preset = req.query.preset === '720p' ? '720p' : '1080p';
-      const includeAudio = req.query.audio === 'true';
-      const useDefaultSource = req.query.defaultSource === 'true';
-      const introDelaySec = Math.max(0, Math.min(10, Number(req.query.introDelay) || 0));
-      const targetHeight = preset === '720p' ? 720 : 1080;
-      const targetWidth = preset === '720p' ? 1280 : 1920;
-
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'her-eyes-mp4-'));
-      const inputPath = path.join(tmpDir, 'recorded.webm');
-      const outputPath = path.join(tmpDir, 'her_eyes_ascii.mp4');
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length < 4) {
+        res.status(400).json({ error: 'Invalid frame batch buffer.' });
+        return;
+      }
 
       try {
-        fs.writeFileSync(inputPath, rawBody);
-
-        const ffmpegArgs: string[] = [
-          '-y',
-          '-i', inputPath,
-        ];
-
-        const canMuxDefaultAudio = includeAudio && useDefaultSource && fs.existsSync(DEFAULT_SOURCE_VIDEO);
-        if (canMuxDefaultAudio) {
-          ffmpegArgs.push('-i', DEFAULT_SOURCE_VIDEO);
+        let offset = 0;
+        const count = buf.readUInt32LE(offset);
+        offset += 4;
+        if (count === 0 || count > 120) {
+          res.status(400).json({ error: 'Frame batch count out of bounds.' });
+          return;
         }
 
-        // Preserve aspect ratio, centre on pure black canvas, force even H.264 dimensions
-        const filterComplex =
-          `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease,` +
-          `pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`;
-
-        ffmpegArgs.push(
-          '-vf', filterComplex,
-          '-map', '0:v:0',
-        );
-
-        if (canMuxDefaultAudio) {
-          ffmpegArgs.push('-map', '1:a:0?');
-          if (introDelaySec > 0.05) {
-            const delayMs = Math.round(introDelaySec * 1000);
-            ffmpegArgs.push('-af', `adelay=${delayMs}|${delayMs}`);
+        let written = 0;
+        for (let i = 0; i < count; i++) {
+          if (offset + 8 > buf.length) {
+            res.status(400).json({ error: 'Truncated frame batch header.' });
+            return;
           }
-          ffmpegArgs.push('-c:a', 'aac', '-b:a', '160k', '-shortest');
-        } else if (includeAudio) {
-          ffmpegArgs.push('-map', '0:a:0?', '-c:a', 'aac', '-b:a', '160k');
-        } else {
-          ffmpegArgs.push('-an');
+          const frameIndex = buf.readUInt32LE(offset);
+          const byteLen = buf.readUInt32LE(offset + 4);
+          offset += 8;
+
+          if (frameIndex > 10000 || byteLen === 0 || offset + byteLen > buf.length) {
+            res.status(400).json({ error: 'Invalid frame slice inside batch.' });
+            return;
+          }
+
+          const frameFile = path.join(session.framesDir, `frame_${String(frameIndex).padStart(6, '0')}.jpg`);
+          fs.writeFileSync(frameFile, buf.subarray(offset, offset + byteLen));
+          offset += byteLen;
+          written += 1;
+          if (frameIndex + 1 > session.frameCount) {
+            session.frameCount = frameIndex + 1;
+          }
         }
 
-        ffmpegArgs.push(
-          '-c:v', 'libx264',
-          '-preset', 'fast',
-          '-crf', '20',
-          '-pix_fmt', 'yuv420p',
-          '-movflags', '+faststart',
-          '-r', '30',
-          outputPath
-        );
-
-        await execFileAsync('ffmpeg', ffmpegArgs, { maxBuffer: 1024 * 1024 * 16 });
-
-        const filename = includeAudio ? 'her_eyes_ascii.mp4' : 'her_eyes_ascii_silent.mp4';
-        res.setHeader('Content-Type', 'video/mp4');
-        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-        const fileBuffer = fs.readFileSync(outputPath);
-        res.send(fileBuffer);
+        res.json({ ok: true, written, totalSeen: session.frameCount });
       } catch (error) {
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'FFmpeg transcoding failed.',
-        });
-      } finally {
-        try {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
-        } catch {
-          // ignore cleanup errors
-        }
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to write frame batch.' });
       }
     }
   );
 
+  // 4. Assemble exact numbered JPEG sequence into rock-solid CFR H.264 MP4
+  app.post('/api/export/:sessionId/finish', async (req, res) => {
+    const session = validateSessionId(req.params.sessionId);
+    if (!session) {
+      res.status(404).json({ error: 'Export session not found.' });
+      return;
+    }
+
+    if (session.frameCount < 2) {
+      cleanupSession(session.id);
+      res.status(400).json({ error: 'No frames received for encoding.' });
+      return;
+    }
+
+    try {
+      const files = fs
+        .readdirSync(session.framesDir)
+        .filter((f) => /^frame_\d{6}\.jpg$/.test(f))
+        .sort();
+
+      if (files.length < 2) {
+        throw new Error('Frame sequence is empty or incomplete.');
+      }
+
+      // Check for gaps and fill any rare missing frame index by duplicating previous frame
+      // so FFmpeg image2 demuxer never stops early or shifts timing.
+      const totalFrames = session.frameCount;
+      for (let i = 0; i < totalFrames; i++) {
+        const expected = path.join(session.framesDir, `frame_${String(i).padStart(6, '0')}.jpg`);
+        if (!fs.existsSync(expected) && i > 0) {
+          const prev = path.join(session.framesDir, `frame_${String(i - 1).padStart(6, '0')}.jpg`);
+          if (fs.existsSync(prev)) fs.copyFileSync(prev, expected);
+        }
+      }
+
+      const totalDurationSec = totalFrames / session.fps;
+      const pattern = path.join(session.framesDir, 'frame_%06d.jpg');
+
+      const audioSourcePath = session.includeAudio
+        ? session.useDefaultSource && fs.existsSync(DEFAULT_SOURCE_VIDEO)
+          ? DEFAULT_SOURCE_VIDEO
+          : session.customAudioPath
+        : null;
+
+      // Verify audio stream actually exists before mapping
+      let hasAudioStream = false;
+      if (audioSourcePath && fs.existsSync(audioSourcePath)) {
+        try {
+          const { stdout } = await execFileAsync('ffprobe', [
+            '-v', 'quiet',
+            '-select_streams', 'a:0',
+            '-show_entries', 'stream=codec_type',
+            '-of', 'csv=p=0',
+            audioSourcePath,
+          ]);
+          hasAudioStream = stdout.trim().includes('audio');
+        } catch {
+          hasAudioStream = false;
+        }
+      }
+
+      const ffmpegArgs: string[] = [
+        '-y',
+        '-framerate', String(session.fps),
+        '-start_number', '0',
+        '-i', pattern,
+      ];
+
+      if (hasAudioStream && audioSourcePath) {
+        ffmpegArgs.push('-i', audioSourcePath);
+      }
+
+      ffmpegArgs.push(
+        '-vf',
+        `scale=${session.width}:${session.height}:force_original_aspect_ratio=decrease:flags=lanczos,` +
+          `pad=${session.width}:${session.height}:(ow-iw)/2:(oh-ih)/2:color=black,` +
+          `setsar=1,format=yuv420p`,
+        '-map', '0:v:0'
+      );
+
+      if (hasAudioStream) {
+        const delayMs = Math.round(session.introDelaySec * 1000);
+        const audioFilters = ['aresample=async=1:first_pts=0'];
+        if (delayMs > 0) {
+          audioFilters.push(`adelay=${delayMs}|${delayMs}`);
+        }
+        // Pad silence through the romantic outro so video never truncates early
+        audioFilters.push(`apad=whole_dur=${totalDurationSec.toFixed(3)}`);
+
+        ffmpegArgs.push(
+          '-map', '1:a:0',
+          '-af', audioFilters.join(','),
+          '-c:a', 'aac',
+          '-b:a', '160k',
+          '-ar', '48000',
+          '-ac', '2'
+        );
+      } else {
+        ffmpegArgs.push('-an');
+      }
+
+      ffmpegArgs.push(
+        '-c:v', 'libx264',
+        '-profile:v', 'high',
+        '-level', '4.1',
+        '-preset', 'medium',
+        '-crf', '18',
+        '-g', String(session.fps),
+        '-keyint_min', String(session.fps),
+        '-sc_threshold', '0',
+        '-bf', '2',
+        '-vsync', 'cfr',
+        '-r', String(session.fps),
+        '-pix_fmt', 'yuv420p',
+        '-color_range', 'tv',
+        '-colorspace', 'bt709',
+        '-color_primaries', 'bt709',
+        '-color_trc', 'bt709',
+        '-t', totalDurationSec.toFixed(3),
+        '-movflags', '+faststart',
+        session.outputPath
+      );
+
+      await execFileAsync('ffmpeg', ffmpegArgs, { maxBuffer: 1024 * 1024 * 24 });
+      session.finished = true;
+
+      const stat = fs.statSync(session.outputPath);
+      res.json({
+        ok: true,
+        downloadUrl: `/api/export/${session.id}/download`,
+        filename: session.downloadName,
+        sizeBytes: stat.size,
+        frames: totalFrames,
+        durationSec: totalDurationSec,
+        hasAudio: hasAudioStream,
+      });
+    } catch (error) {
+      cleanupSession(session.id);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'FFmpeg MP4 encoding failed.',
+      });
+    }
+  });
+
+  // 5. Stream the finished MP4 (supports Range requests for in-browser preview!)
+  app.get('/api/export/:sessionId/download', (req, res) => {
+    const session = validateSessionId(req.params.sessionId);
+    if (!session || !session.finished || !fs.existsSync(session.outputPath)) {
+      res.status(404).json({ error: 'Exported video not found or expired.' });
+      return;
+    }
+
+    const stat = fs.statSync(session.outputPath);
+    const isAttachment = req.query.dl === '1';
+
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (isAttachment) {
+      res.setHeader('Content-Disposition', `attachment; filename="${session.downloadName}"`);
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const match = /bytes=(\d+)-(\d*)/.exec(range);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(stat.size - 1, parseInt(match[2], 10)) : stat.size - 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(session.outputPath, { start, end }).pipe(res);
+        return;
+      }
+    }
+
+    res.setHeader('Content-Length', String(stat.size));
+    fs.createReadStream(session.outputPath).pipe(res);
+  });
+
+  // 6. Cancel & clean up
+  app.post('/api/export/:sessionId/cancel', (req, res) => {
+    cleanupSession(req.params.sessionId);
+    res.json({ ok: true });
+  });
+
   // Serve Vite middlewares in dev, static build in prod
   if (!IS_PROD) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

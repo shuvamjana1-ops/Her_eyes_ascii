@@ -81,9 +81,20 @@ class VideoExporter:
                 "-r", f"{fps:.6f}",
                 "-i", "-",
                 "-c:v", "libx264",
+                "-profile:v", "high",
+                "-level", "4.1",
                 "-preset", "medium",
                 "-crf", "18",
+                "-g", str(max(1, int(round(fps)))),
+                "-keyint_min", str(max(1, int(round(fps)))),
+                "-sc_threshold", "0",
+                "-bf", "2",
+                "-vsync", "cfr",
                 "-pix_fmt", "yuv420p",
+                "-color_range", "tv",
+                "-colorspace", "bt709",
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
                 "-movflags", "+faststart",
                 str(silent_mp4),
             ]
@@ -147,7 +158,13 @@ class VideoExporter:
             if use_audio:
                 if progress_cb:
                     progress_cb(0.96, "Muxing original audio stream...")
+                total_dur = written / fps
                 delay_ms = int(round(settings.intro_duration_s * 1000)) if settings.show_intro else 0
+                af_parts = ["aresample=async=1:first_pts=0"]
+                if delay_ms > 0:
+                    af_parts.append(f"adelay={delay_ms}|{delay_ms}")
+                af_parts.append(f"apad=whole_dur={total_dur:.3f}")
+
                 mux_cmd = [
                     ffmpeg,
                     "-y",
@@ -156,12 +173,15 @@ class VideoExporter:
                     "-map", "0:v:0",
                     "-map", "1:a:0?",
                     "-c:v", "copy",
+                    "-af", ",".join(af_parts),
+                    "-c:a", "aac",
+                    "-b:a", "160k",
+                    "-ar", "48000",
+                    "-ac", "2",
+                    "-t", f"{total_dur:.3f}",
+                    "-movflags", "+faststart",
+                    str(out_path),
                 ]
-                if delay_ms > 0:
-                    mux_cmd += ["-af", f"adelay={delay_ms}|{delay_ms}", "-c:a", "aac", "-b:a", "160k"]
-                else:
-                    mux_cmd += ["-c:a", "aac", "-b:a", "160k"]
-                mux_cmd += ["-movflags", "+faststart", "-shortest", str(out_path)]
 
                 mux_res = subprocess.run(mux_cmd, capture_output=True, text=True)
                 if mux_res.returncode != 0:

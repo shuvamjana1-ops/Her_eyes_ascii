@@ -30,8 +30,10 @@ function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
 export class WebAsciiEyeEngine {
   private sampleCanvas: HTMLCanvasElement;
   private sampleCtx: CanvasRenderingContext2D;
-  private glowCanvas: HTMLCanvasElement;
-  private glowCtx: CanvasRenderingContext2D;
+  private glowA: HTMLCanvasElement;
+  private glowACtx: CanvasRenderingContext2D;
+  private glowB: HTMLCanvasElement;
+  private glowBCtx: CanvasRenderingContext2D;
 
   private prevLum: Float32Array | null = null;
   private prevR: Float32Array | null = null;
@@ -39,6 +41,7 @@ export class WebAsciiEyeEngine {
   private prevB: Float32Array | null = null;
   private rawLum: Float32Array | null = null;
   private sharpenedLum: Float32Array | null = null;
+  private hasPrevFrame = false;
   private lastCols = 0;
   private lastRows = 0;
 
@@ -48,17 +51,25 @@ export class WebAsciiEyeEngine {
     if (!sCtx) throw new Error('Could not initialize 2D sampling context.');
     this.sampleCtx = sCtx;
 
-    this.glowCanvas = document.createElement('canvas');
-    const gCtx = this.glowCanvas.getContext('2d');
-    if (!gCtx) throw new Error('Could not initialize 2D glow context.');
-    this.glowCtx = gCtx;
+    // Two tiny canvases for filter-free multi-pass bilinear optical bloom
+    // (100% glitch-free across Chrome, Safari, Firefox, and headless renderers)
+    this.glowA = document.createElement('canvas');
+    const aCtx = this.glowA.getContext('2d');
+    if (!aCtx) throw new Error('Could not initialize glow pass A context.');
+    this.glowACtx = aCtx;
+
+    this.glowB = document.createElement('canvas');
+    const bCtx = this.glowB.getContext('2d');
+    if (!bCtx) throw new Error('Could not initialize glow pass B context.');
+    this.glowBCtx = bCtx;
   }
 
   public resetTemporal(): void {
-    this.prevLum = null;
-    this.prevR = null;
-    this.prevG = null;
-    this.prevB = null;
+    this.hasPrevFrame = false;
+    if (this.prevLum) this.prevLum.fill(0);
+    if (this.prevR) this.prevR.fill(0);
+    if (this.prevG) this.prevG.fill(0);
+    if (this.prevB) this.prevB.fill(0);
   }
 
   private ensureBuffers(cols: number, rows: number): void {
@@ -72,6 +83,7 @@ export class WebAsciiEyeEngine {
     this.prevB = new Float32Array(total);
     this.rawLum = new Float32Array(total);
     this.sharpenedLum = new Float32Array(total);
+    this.hasPrevFrame = false;
     this.lastCols = cols;
     this.lastRows = rows;
   }
@@ -91,38 +103,51 @@ export class WebAsciiEyeEngine {
   ): { cols: number; rows: number } {
     const srcW = video.videoWidth || 324;
     const srcH = video.videoHeight || 150;
-    const aspect = srcW / srcH;
+    const aspect = srcW / Math.max(1, srcH);
 
-    // Clear pure black cinematic canvas
+    // Always reset composite state and clear pure black
+    targetCtx.save();
+    targetCtx.globalCompositeOperation = 'source-over';
+    targetCtx.globalAlpha = 1;
     targetCtx.fillStyle = '#000000';
     targetCtx.fillRect(0, 0, canvasW, canvasH);
 
-    // Compute centred draw rect preserving original eye aspect ratio
-    const padX = canvasW * 0.96;
-    const padY = canvasH * 0.92;
-    let drawW = padX;
+    // Compute centred integer draw rect preserving original eye aspect ratio
+    const maxW = canvasW * 0.96;
+    const maxH = canvasH * 0.92;
+    let drawW = maxW;
     let drawH = drawW / aspect;
-    if (drawH > padY) {
-      drawH = padY;
+    if (drawH > maxH) {
+      drawH = maxH;
       drawW = drawH * aspect;
     }
-    const offsetX = (canvasW - drawW) * 0.5;
-    const offsetY = (canvasH - drawH) * 0.5;
+    drawW = Math.max(2, Math.floor(drawW));
+    drawH = Math.max(2, Math.floor(drawH));
+    const offsetX = Math.floor((canvasW - drawW) * 0.5);
+    const offsetY = Math.floor((canvasH - drawH) * 0.5);
 
-    const fade = options?.fadeAlpha ?? 1;
-    if (fade <= 0.005) {
-      return { cols: settings.columns, rows: Math.max(16, Math.round((settings.columns / aspect) * 0.55)) };
+    const fade = clamp01(options?.fadeAlpha ?? 1);
+    if (fade <= 0.004 || video.readyState < 2) {
+      targetCtx.restore();
+      return {
+        cols: settings.columns,
+        rows: Math.max(16, Math.round((settings.columns / aspect) * 0.56)),
+      };
     }
 
     if (options?.showOriginal) {
-      targetCtx.save();
       targetCtx.globalAlpha = fade;
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = 'high';
       targetCtx.drawImage(video, offsetX, offsetY, drawW, drawH);
       targetCtx.restore();
-      return { cols: settings.columns, rows: Math.max(16, Math.round((settings.columns / aspect) * 0.55)) };
+      return {
+        cols: settings.columns,
+        rows: Math.max(16, Math.round((settings.columns / aspect) * 0.56)),
+      };
     }
 
-    // Character cell geometry tuned for JetBrains Mono (width/height ≈ 0.58)
+    // Character cell geometry tuned for JetBrains Mono (width/height ≈ 0.56)
     const charAspect = 0.56;
     const cols = Math.max(52, Math.min(200, Math.round(settings.columns)));
     const rows = Math.max(18, Math.round((cols / aspect) * charAspect));
@@ -130,9 +155,10 @@ export class WebAsciiEyeEngine {
 
     const cellW = drawW / cols;
     const cellH = drawH / rows;
-    const fontSize = Math.max(6, Math.min(cellH * 1.06, cellW / charAspect * 1.08));
+    const fontSize = Math.max(6, Math.min(cellH * 1.04, (cellW / charAspect) * 1.04));
 
-    // Downsample real video frame (untouched pixel data)
+    // Sample untouched source video frame cleanly into tiny RGB buffer
+    this.sampleCtx.globalCompositeOperation = 'copy';
     this.sampleCtx.imageSmoothingEnabled = true;
     this.sampleCtx.imageSmoothingQuality = 'high';
     this.sampleCtx.drawImage(video, 0, 0, cols, rows);
@@ -146,27 +172,26 @@ export class WebAsciiEyeEngine {
     const prevB = this.prevB!;
 
     // Pass 1: ITU-R BT.709 perceived luminance
-    for (let i = 0, p = 0; i < cols * rows; i++, p += 4) {
+    const totalCells = cols * rows;
+    for (let i = 0, p = 0; i < totalCells; i++, p += 4) {
       rawLum[i] = (0.2126 * imgData[p] + 0.7152 * imgData[p + 1] + 0.0722 * imgData[p + 2]) / 255;
     }
 
-    // Pass 2: Gentle 3x3 unsharp edge boost preserves eyelashes, eyelid crease, and pupil glints
+    // Pass 2: Subtle local edge sharpening preserves eyelashes, eyelid crease, and catchlights
     const edgeBoost = settings.edgeBoost;
     if (edgeBoost > 0.01) {
       for (let y = 0; y < rows; y++) {
         const y0 = y > 0 ? y - 1 : y;
         const y1 = y < rows - 1 ? y + 1 : y;
+        const rowOff = y * cols;
+        const upOff = y0 * cols;
+        const dnOff = y1 * cols;
         for (let x = 0; x < cols; x++) {
           const x0 = x > 0 ? x - 1 : x;
           const x1 = x < cols - 1 ? x + 1 : x;
-          const idx = y * cols + x;
-          const neighborAvg =
-            (rawLum[y0 * cols + x] +
-              rawLum[y1 * cols + x] +
-              rawLum[y * cols + x0] +
-              rawLum[y * cols + x1]) *
-            0.25;
-          sharpened[idx] = rawLum[idx] + (rawLum[idx] - neighborAvg) * edgeBoost * 1.6;
+          const idx = rowOff + x;
+          const avg = (rawLum[upOff + x] + rawLum[dnOff + x] + rawLum[rowOff + x0] + rawLum[rowOff + x1]) * 0.25;
+          sharpened[idx] = rawLum[idx] + (rawLum[idx] - avg) * edgeBoost * 1.5;
         }
       }
     } else {
@@ -177,27 +202,24 @@ export class WebAsciiEyeEngine {
     const maxIdx = palette.length - 1;
     const invGamma = 1 / Math.max(0.3, settings.gamma);
     const invDensity = 1 / Math.max(0.35, settings.density);
-    const smoothBase = Math.max(0, Math.min(0.85, settings.temporalSmoothing));
+    const smoothBase = Math.max(0, Math.min(0.82, settings.temporalSmoothing));
     const intensity = Math.max(0, Math.min(2, settings.colourIntensity));
     const mode = settings.colourMode;
-    const hasPrev = this.prevLum !== null;
+    const usePrev = this.hasPrevFrame && smoothBase > 0;
 
-    targetCtx.save();
-    targetCtx.globalAlpha = fade;
-    targetCtx.font = `600 ${fontSize.toFixed(2)}px "JetBrains Mono", ui-monospace, monospace`;
-    targetCtx.textAlign = 'center';
-    targetCtx.textBaseline = 'middle';
-
-    // Draw original image clipped to the left side when split wipe mode is active
+    // Draw split original half first if active
     const splitRatio = options?.splitRatio;
     const splitActive = typeof splitRatio === 'number' && splitRatio > 0 && splitRatio < 1;
-    const splitX = splitActive ? offsetX + drawW * splitRatio : offsetX;
+    const splitX = splitActive ? Math.round(offsetX + drawW * splitRatio) : offsetX;
 
     if (splitActive) {
       targetCtx.save();
+      targetCtx.globalAlpha = fade;
       targetCtx.beginPath();
       targetCtx.rect(offsetX, offsetY, splitX - offsetX, drawH);
       targetCtx.clip();
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = 'high';
       targetCtx.drawImage(video, offsetX, offsetY, drawW, drawH);
       targetCtx.restore();
 
@@ -207,14 +229,21 @@ export class WebAsciiEyeEngine {
       targetCtx.clip();
     }
 
+    targetCtx.globalAlpha = fade;
+    targetCtx.font = `600 ${Math.round(fontSize * 10) / 10}px "JetBrains Mono", ui-monospace, monospace`;
+    targetCtx.textAlign = 'center';
+    targetCtx.textBaseline = 'middle';
+
+    // Precompute cell centre coordinates snapped to whole pixels to prevent text shimmer
     const startCol = splitActive ? Math.max(0, Math.floor((splitX - offsetX) / cellW)) : 0;
 
     for (let y = 0; y < rows; y++) {
-      const cy = offsetY + (y + 0.5) * cellH;
+      const cy = Math.round(offsetY + (y + 0.5) * cellH);
       const yNorm = y / Math.max(1, rows - 1);
+      const rowOff = y * cols;
 
       for (let x = startCol; x < cols; x++) {
-        const idx = y * cols + x;
+        const idx = rowOff + x;
         const p = idx * 4;
 
         let lum = (sharpened[idx] - 0.5) * settings.contrast + 0.5 + settings.brightness;
@@ -227,14 +256,15 @@ export class WebAsciiEyeEngine {
         let g = imgData[p + 1];
         let b = imgData[p + 2];
 
-        // Adaptive temporal smoothing reduces grain flicker without softening blinks
-        if (smoothBase > 0 && hasPrev && prevLum[idx] > 0) {
+        // Consistent adaptive temporal smoothing (no dark-cell strobing!)
+        if (usePrev) {
           const delta = Math.abs(lum - prevLum[idx]);
           const dynAlpha = smoothBase * Math.exp(-delta * 7.5);
-          lum = lum * (1 - dynAlpha) + prevLum[idx] * dynAlpha;
-          r = r * (1 - dynAlpha) + prevR[idx] * dynAlpha;
-          g = g * (1 - dynAlpha) + prevG[idx] * dynAlpha;
-          b = b * (1 - dynAlpha) + prevB[idx] * dynAlpha;
+          const keep = 1 - dynAlpha;
+          lum = lum * keep + prevLum[idx] * dynAlpha;
+          r = r * keep + prevR[idx] * dynAlpha;
+          g = g * keep + prevG[idx] * dynAlpha;
+          b = b * keep + prevB[idx] * dynAlpha;
         }
 
         prevLum[idx] = lum;
@@ -249,13 +279,11 @@ export class WebAsciiEyeEngine {
         const ch = palette[charIdx];
         if (ch === ' ') continue;
 
-        // Lift dark/midtones gracefully so colours shine on pure black
         const lift = 0.28 + 0.72 * Math.pow(denseLum, 0.76);
-        let br = clamp255(r * lift);
-        let bg = clamp255(g * lift);
-        let bb = clamp255(b * lift);
+        const br = clamp255(r * lift);
+        const bg = clamp255(g * lift);
+        const bb = clamp255(b * lift);
 
-        // Apply colour intensity (saturation)
         const cellLum = 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
         let fr = clamp255(cellLum + (br - cellLum) * intensity);
         let fg = clamp255(cellLum + (bg - cellLum) * intensity);
@@ -266,7 +294,7 @@ export class WebAsciiEyeEngine {
           fb = clamp255(fb * 1.02);
         } else if (mode === 'romantic') {
           const xNorm = x / Math.max(1, cols - 1);
-          const wave = 0.88 + 0.16 * Math.sin((xNorm * 2.2 + yNorm * 1.1) * Math.PI + timeSec * 0.5);
+          const wave = 0.88 + 0.14 * Math.sin((xNorm * 2.2 + yNorm * 1.1) * Math.PI + timeSec * 0.45);
           let ar: number, ag: number, ab: number;
           if (denseLum < 0.55) {
             const t = denseLum / 0.55;
@@ -324,52 +352,80 @@ export class WebAsciiEyeEngine {
           fb = clamp255(fb * 0.25 + ab * 0.75);
         }
 
-        // Smooth fade into pure black for darkest cells
         const mask = clamp01((denseLum - 0.028) / 0.14);
         const rr = Math.round(fr * mask);
         const gg = Math.round(fg * mask);
         const bb2 = Math.round(fb * mask);
         if (rr + gg + bb2 < 12) continue;
 
+        const cx = Math.round(offsetX + (x + 0.5) * cellW);
         targetCtx.fillStyle = `rgb(${rr},${gg},${bb2})`;
-        targetCtx.fillText(ch, offsetX + (x + 0.5) * cellW, cy);
+        targetCtx.fillText(ch, cx, cy);
       }
+    }
+
+    // Mark frame as stored so next frame blends cleanly
+    if (!splitActive) {
+      this.hasPrevFrame = true;
     }
 
     if (splitActive) {
       targetCtx.restore();
-      // Subtle hairline divider between original video and ASCII eye
-      targetCtx.strokeStyle = 'rgba(255,255,255,0.65)';
-      targetCtx.lineWidth = 1.5;
-      targetCtx.beginPath();
-      targetCtx.moveTo(splitX, offsetY);
-      targetCtx.lineTo(splitX, offsetY + drawH);
-      targetCtx.stroke();
     }
 
-    // Subtle downsampled additive optical glow pass for luminous eye character
+    // Filter-free multi-pass bilinear optical bloom (zero CSS filter glitches or flickering!)
     if (settings.glowStrength > 0.02) {
-      const gw = Math.max(64, Math.round(canvasW * 0.25));
-      const gh = Math.max(36, Math.round(canvasH * 0.25));
-      if (this.glowCanvas.width !== gw || this.glowCanvas.height !== gh) {
-        this.glowCanvas.width = gw;
-        this.glowCanvas.height = gh;
+      const aw = Math.max(48, Math.round(canvasW * 0.18));
+      const ah = Math.max(27, Math.round(canvasH * 0.18));
+      const bw = Math.max(24, Math.round(canvasW * 0.075));
+      const bh = Math.max(14, Math.round(canvasH * 0.075));
+
+      if (this.glowA.width !== aw || this.glowA.height !== ah) {
+        this.glowA.width = aw;
+        this.glowA.height = ah;
       }
-      this.glowCtx.clearRect(0, 0, gw, gh);
-      this.glowCtx.save();
-      this.glowCtx.filter = 'blur(6px)';
-      this.glowCtx.drawImage(targetCtx.canvas, 0, 0, gw, gh);
-      this.glowCtx.restore();
+      if (this.glowB.width !== bw || this.glowB.height !== bh) {
+        this.glowB.width = bw;
+        this.glowB.height = bh;
+      }
+
+      this.glowACtx.globalCompositeOperation = 'copy';
+      this.glowACtx.imageSmoothingEnabled = true;
+      this.glowACtx.imageSmoothingQuality = 'high';
+      this.glowACtx.drawImage(targetCtx.canvas, 0, 0, aw, ah);
+
+      this.glowBCtx.globalCompositeOperation = 'copy';
+      this.glowBCtx.imageSmoothingEnabled = true;
+      this.glowBCtx.imageSmoothingQuality = 'high';
+      this.glowBCtx.drawImage(this.glowA, 0, 0, bw, bh);
 
       targetCtx.save();
-      targetCtx.globalCompositeOperation = 'lighter';
-      targetCtx.globalAlpha = settings.glowStrength * 0.42 * fade;
       if (splitActive) {
         targetCtx.beginPath();
         targetCtx.rect(splitX, offsetY, offsetX + drawW - splitX, drawH);
         targetCtx.clip();
       }
-      targetCtx.drawImage(this.glowCanvas, 0, 0, canvasW, canvasH);
+      targetCtx.globalCompositeOperation = 'lighter';
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = 'high';
+      targetCtx.globalAlpha = settings.glowStrength * 0.34 * fade;
+      targetCtx.drawImage(this.glowA, 0, 0, canvasW, canvasH);
+      targetCtx.globalAlpha = settings.glowStrength * 0.28 * fade;
+      targetCtx.drawImage(this.glowB, 0, 0, canvasW, canvasH);
+      targetCtx.restore();
+    }
+
+    // Crisp split divider line drawn last on top of glow
+    if (splitActive) {
+      targetCtx.save();
+      targetCtx.globalCompositeOperation = 'source-over';
+      targetCtx.globalAlpha = 1;
+      targetCtx.strokeStyle = 'rgba(255,255,255,0.75)';
+      targetCtx.lineWidth = 2;
+      targetCtx.beginPath();
+      targetCtx.moveTo(splitX, offsetY);
+      targetCtx.lineTo(splitX, offsetY + drawH);
+      targetCtx.stroke();
       targetCtx.restore();
     }
 
@@ -385,10 +441,13 @@ export class WebAsciiEyeEngine {
     progress01: number
   ): void {
     const p = clamp01(progress01);
+    targetCtx.save();
+    targetCtx.globalCompositeOperation = 'source-over';
+    targetCtx.globalAlpha = 1;
     targetCtx.fillStyle = '#000000';
     targetCtx.fillRect(0, 0, canvasW, canvasH);
 
-    // Subtle distant ambient nebula glow behind romantic text
+    // Subtle radial ambient glow behind romantic text
     const rad = targetCtx.createRadialGradient(
       canvasW * 0.5,
       canvasH * 0.5,
@@ -397,18 +456,17 @@ export class WebAsciiEyeEngine {
       canvasH * 0.5,
       Math.max(canvasW, canvasH) * 0.45
     );
-    rad.addColorStop(0, 'rgba(244, 63, 94, 0.08)');
+    rad.addColorStop(0, 'rgba(244, 63, 94, 0.085)');
     rad.addColorStop(0.55, 'rgba(139, 92, 246, 0.03)');
     rad.addColorStop(1, 'rgba(0, 0, 0, 0)');
     targetCtx.fillStyle = rad;
     targetCtx.fillRect(0, 0, canvasW, canvasH);
 
-    targetCtx.save();
     targetCtx.textAlign = 'center';
     targetCtx.textBaseline = 'middle';
 
-    const mainSize = Math.max(24, Math.min(54, Math.round(canvasH * 0.072)));
-    const subSize = Math.max(18, Math.min(40, Math.round(canvasH * 0.052)));
+    const mainSize = Math.max(24, Math.min(62, Math.round(canvasH * 0.072)));
+    const subSize = Math.max(18, Math.min(46, Math.round(canvasH * 0.052)));
 
     if (phase === 'intro') {
       const typed = Math.round(INTRO_LINE.length * Math.min(1, p / 0.58));
@@ -416,7 +474,7 @@ export class WebAsciiEyeEngine {
       const alpha = p < 0.72 ? easeInOut(p / 0.16) : 1 - easeInOut((p - 0.72) / 0.28);
       targetCtx.font = `italic 500 ${mainSize}px "Cormorant Garamond", Georgia, serif`;
       targetCtx.fillStyle = `rgba(250, 240, 244, ${alpha.toFixed(3)})`;
-      targetCtx.fillText(text, canvasW * 0.5, canvasH * 0.5);
+      targetCtx.fillText(text, Math.round(canvasW * 0.5), Math.round(canvasH * 0.5));
     } else if (phase === 'outro-1') {
       const a1 = easeInOut(Math.min(1, p / 0.26));
       const a2 = easeInOut(Math.max(0, Math.min(1, (p - 0.28) / 0.28)));
@@ -424,11 +482,11 @@ export class WebAsciiEyeEngine {
 
       targetCtx.font = `400 ${subSize}px "Cormorant Garamond", Georgia, serif`;
       targetCtx.fillStyle = `rgba(220, 208, 218, ${(a1 * fadeOut).toFixed(3)})`;
-      targetCtx.fillText(OUTRO_LINES[0], canvasW * 0.5, canvasH * 0.44);
+      targetCtx.fillText(OUTRO_LINES[0], Math.round(canvasW * 0.5), Math.round(canvasH * 0.44));
 
       targetCtx.font = `italic 500 ${mainSize}px "Cormorant Garamond", Georgia, serif`;
       targetCtx.fillStyle = `rgba(253, 214, 228, ${(a2 * fadeOut).toFixed(3)})`;
-      targetCtx.fillText(OUTRO_LINES[1], canvasW * 0.5, canvasH * 0.56);
+      targetCtx.fillText(OUTRO_LINES[1], Math.round(canvasW * 0.5), Math.round(canvasH * 0.56));
     } else {
       const aIn = easeInOut(Math.min(1, p / 0.28));
       const aOut = 1 - easeInOut(Math.max(0, (p - 0.82) / 0.18));
@@ -436,7 +494,7 @@ export class WebAsciiEyeEngine {
 
       targetCtx.font = `500 ${mainSize}px "Cormorant Garamond", Georgia, serif`;
       targetCtx.fillStyle = `rgba(255, 228, 236, ${alpha.toFixed(3)})`;
-      targetCtx.fillText(FINAL_LINE, canvasW * 0.5, canvasH * 0.5);
+      targetCtx.fillText(FINAL_LINE, Math.round(canvasW * 0.5), Math.round(canvasH * 0.5));
     }
 
     targetCtx.restore();

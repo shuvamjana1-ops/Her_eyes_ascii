@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Clapperboard,
+  Code2,
   Download,
+  Info,
   Maximize2,
   Minimize2,
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -21,6 +24,7 @@ import {
   ViewMode,
 } from './types/studio';
 import { WebAsciiEyeEngine } from './utils/asciiEngine';
+import { ExportResult, runDeterministicMp4Export } from './utils/frameExporter';
 import {
   DEFAULT_SETTINGS,
   DEFAULT_VIDEO_URL,
@@ -36,17 +40,6 @@ function formatTime(sec: number): string {
   const mins = Math.floor(s / 60);
   const rem = Math.floor(s % 60);
   return `${mins}:${rem.toString().padStart(2, '0')}`;
-}
-
-function triggerDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export default function App() {
@@ -65,6 +58,7 @@ export default function App() {
   const [gridInfo, setGridInfo] = useState<{ cols: number; rows: number }>({ cols: 124, rows: 32 });
   const [videoReady, setVideoReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [activeMobileTab, setActiveMobileTab] = useState<'studio' | 'cinema' | 'code' | 'specs'>('studio');
 
   // Export state
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -72,6 +66,7 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStatus, setExportStatus] = useState('Ready');
   const [exportError, setExportError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sideOriginalRef = useRef<HTMLVideoElement | null>(null);
@@ -79,7 +74,6 @@ export default function App() {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<WebAsciiEyeEngine | null>(null);
   const exportAbortRef = useRef<boolean>(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
 
   const settingsRef = useRef(settings);
   const viewModeRef = useRef(viewMode);
@@ -433,205 +427,52 @@ export default function App() {
     };
   }, [draggingSplit, handleSplitPointer]);
 
-  // Real Canvas -> MediaRecorder -> FFmpeg H.264 MP4 export
+  // Deterministic frame-by-frame JPEG batch -> FFmpeg CFR H.264 MP4 export
   const handleStartExport = async (includeAudio: boolean) => {
-    const video = videoRef.current;
-    if (!video || exporting) return;
+    if (exporting) return;
 
     exportAbortRef.current = false;
     setExporting(true);
     setExportError(null);
-    setExportProgress(0.02);
-    setExportStatus('Preparing high-resolution ASCII canvas...');
-
-    const wasPlaying = !video.paused;
-    const prevMuted = video.muted;
-    const prevTime = video.currentTime;
-    const activeSettings = { ...settings };
-    const is1080 = activeSettings.exportPreset === '1080p';
-    const outW = is1080 ? 1920 : 1280;
-    const outH = is1080 ? 1080 : 720;
-
-    const exportCanvas = document.createElement('canvas');
-    exportCanvas.width = outW;
-    exportCanvas.height = outH;
-    const exportCtx = exportCanvas.getContext('2d');
-    const exportEngine = new WebAsciiEyeEngine();
-
-    if (!exportCtx) {
-      setExportError('Could not create export rendering surface.');
-      setExporting(false);
-      return;
-    }
-
-    const introDur = activeSettings.showIntro ? INTRO_DURATION_S : 0;
-    const videoDur = video.duration || 16.25;
-    const outroDur = activeSettings.showOutro ? OUTRO_1_DURATION_S + OUTRO_2_DURATION_S : 0;
-    const totalDur = introDur + videoDur + outroDur;
+    setExportResult(null);
+    setExportProgress(0.01);
+    setExportStatus('Preparing frame-perfect export...');
 
     try {
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-        ? 'video/webm;codecs=vp8'
-        : 'video/webm';
-
-      const canvasStream = exportCanvas.captureStream(30);
-      const chunks: Blob[] = [];
-      const recorder = new MediaRecorder(canvasStream, {
-        mimeType,
-        videoBitsPerSecond: is1080 ? 8_000_000 : 4_500_000,
-      });
-      mediaRecorderRef.current = recorder;
-
-      const recordedPromise = new Promise<Blob>((resolve, reject) => {
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-        };
-        recorder.onerror = () => reject(new Error('Canvas recording failed.'));
-        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+      const result = await runDeterministicMp4Export({
+        videoUrl,
+        isDefaultSource: videoMeta.isDefaultSource,
+        settings,
+        includeAudio,
+        fps: 30,
+        isCancelled: () => exportAbortRef.current,
+        onProgress: (p, msg) => {
+          setExportProgress(p);
+          setExportStatus(msg);
+        },
       });
 
-      video.pause();
-      video.currentTime = 0;
-      video.muted = true;
-      recorder.start(200);
-
-      const waitFrame = () => new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-
-      // 1. Optional romantic intro
-      if (introDur > 0) {
-        const start = performance.now();
-        while (!exportAbortRef.current) {
-          const elapsed = (performance.now() - start) / 1000;
-          if (elapsed >= introDur) break;
-          exportEngine.renderCinematicCard(exportCtx, outW, outH, 'intro', elapsed / introDur);
-          setExportProgress(Math.min(0.88, (elapsed / totalDur) * 0.85));
-          setExportStatus('Rendering romantic intro...');
-          await waitFrame();
-        }
-      }
-
-      // 2. Real untouched video frame-by-frame ASCII pass
-      if (!exportAbortRef.current) {
-        exportEngine.resetTemporal();
-        video.currentTime = 0;
-        await video.play();
-        const fadeDur = 0.65;
-
-        await new Promise<void>((resolve) => {
-          const tick = () => {
-            if (exportAbortRef.current) {
-              video.pause();
-              resolve();
-              return;
-            }
-            const t = video.currentTime;
-            let fadeAlpha = 1;
-            if (activeSettings.showIntro && t < fadeDur) fadeAlpha = Math.max(0.02, t / fadeDur);
-            if (activeSettings.showOutro && videoDur - t < fadeDur) {
-              fadeAlpha = Math.max(0.02, (videoDur - t) / fadeDur);
-            }
-
-            exportEngine.renderFrame(exportCtx, outW, outH, video, activeSettings, t, {
-              fadeAlpha,
-            });
-            setExportProgress(Math.min(0.86, ((introDur + t) / totalDur) * 0.85));
-            setExportStatus(`Rendering eye video ${formatTime(t)} / ${formatTime(videoDur)}`);
-
-            if (video.ended || t >= videoDur - 0.04) {
-              video.pause();
-              resolve();
-              return;
-            }
-            window.requestAnimationFrame(tick);
-          };
-          tick();
-        });
-      }
-
-      // 3. Optional romantic outro
-      if (activeSettings.showOutro && !exportAbortRef.current) {
-        const start1 = performance.now();
-        while (!exportAbortRef.current) {
-          const elapsed = (performance.now() - start1) / 1000;
-          if (elapsed >= OUTRO_1_DURATION_S) break;
-          exportEngine.renderCinematicCard(exportCtx, outW, outH, 'outro-1', elapsed / OUTRO_1_DURATION_S);
-          setExportProgress(Math.min(0.88, ((introDur + videoDur + elapsed) / totalDur) * 0.85));
-          setExportStatus('Rendering romantic outro...');
-          await waitFrame();
-        }
-        const start2 = performance.now();
-        while (!exportAbortRef.current) {
-          const elapsed = (performance.now() - start2) / 1000;
-          if (elapsed >= OUTRO_2_DURATION_S) break;
-          exportEngine.renderCinematicCard(exportCtx, outW, outH, 'outro-2', elapsed / OUTRO_2_DURATION_S);
-          setExportProgress(
-            Math.min(0.9, ((introDur + videoDur + OUTRO_1_DURATION_S + elapsed) / totalDur) * 0.85)
-          );
-          setExportStatus('Rendering final dedication...');
-          await waitFrame();
-        }
-      }
-
-      recorder.stop();
-      const rawBlob = await recordedPromise;
-
-      if (exportAbortRef.current) {
-        setExporting(false);
-        setExportStatus('Export cancelled');
-        return;
-      }
-
-      // 4. Transcode to Android/Instagram-friendly H.264 MP4 via backend FFmpeg
-      setExportProgress(0.92);
-      setExportStatus('Encoding H.264 MP4 with FFmpeg...');
-
-      const query = new URLSearchParams({
-        preset: activeSettings.exportPreset,
-        audio: String(includeAudio),
-        defaultSource: String(videoMeta.isDefaultSource),
-        introDelay: String(introDur),
-      });
-
-      const resp = await fetch(`/api/transcode-mp4?${query.toString()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': rawBlob.type || 'video/webm' },
-        body: rawBlob,
-      });
-
-      if (resp.ok) {
-        const mp4Blob = await resp.blob();
-        const filename = includeAudio ? 'her_eyes_ascii.mp4' : 'her_eyes_ascii_silent.mp4';
-        triggerDownload(mp4Blob, filename);
-        setExportProgress(1);
-        setExportStatus(`Saved ${filename}`);
-        setExportModalOpen(false);
-      } else {
-        // Fallback: save recorded browser WebM directly if server FFmpeg rejects
-        triggerDownload(rawBlob, includeAudio ? 'her_eyes_ascii.webm' : 'her_eyes_ascii_silent.webm');
-        setExportError('H.264 server transcoding was unavailable, so the WebM recording was downloaded instead.');
+      if (result) {
+        setExportResult(result);
+        // Trigger clean automatic download immediately while keeping in-modal preview open
+        const a = document.createElement('a');
+        a.href = `${result.downloadUrl}?dl=1`;
+        a.download = result.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
       }
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Export failed.');
     } finally {
       setExporting(false);
-      mediaRecorderRef.current = null;
-      video.muted = prevMuted;
-      video.currentTime = prevTime;
-      if (wasPlaying) video.play().catch(() => {});
     }
   };
 
   const handleCancelExport = () => {
     exportAbortRef.current = true;
-    try {
-      mediaRecorderRef.current?.stop();
-    } catch {
-      // ignore
-    }
     setExporting(false);
-    setExportModalOpen(false);
+    setExportStatus('Export cancelled');
   };
 
   const updateSettings = (partial: Partial<AsciiSettings>) => {
@@ -658,11 +499,11 @@ export default function App() {
       />
 
       {/* Minimal 3-Zone Top Bar */}
-      <header className="sticky top-0 z-40 border-b border-zinc-900 bg-black/85 backdrop-blur-md">
-        <div className="max-w-[1380px] mx-auto px-6 py-4 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-40 border-b border-zinc-900 bg-black/90 backdrop-blur-md pt-safe">
+        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 h-13 sm:h-auto sm:py-4 flex items-center justify-between gap-4 sm:gap-8">
           <a
             href="#studio"
-            className="font-display text-2xl font-medium tracking-tight text-zinc-100 whitespace-nowrap shrink-0"
+            className="font-display text-xl sm:text-2xl font-medium tracking-tight text-zinc-100 whitespace-nowrap shrink-0"
           >
             Her Eyes
           </a>
@@ -692,22 +533,23 @@ export default function App() {
               setExportError(null);
               setExportModalOpen(true);
             }}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 sm:gap-2 min-h-[38px] sm:min-h-0 px-3.5 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.98] text-xs font-medium text-white transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Export MP4
+            <span className="sm:hidden">Export</span>
+            <span className="hidden sm:inline">Export MP4</span>
           </button>
         </div>
       </header>
 
-      <main className="max-w-[1380px] mx-auto px-6 pb-20">
+      <main className="max-w-[1380px] mx-auto px-4 sm:px-6 pb-24 md:pb-20">
         {/* Intro Title Row */}
-        <section id="studio" className="pt-10 pb-8 flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+        <section id="studio" className="pt-5 pb-5 sm:pt-10 sm:pb-8 flex flex-col lg:flex-row lg:items-end justify-between gap-4 sm:gap-6 scroll-mt-16">
           <div className="max-w-2xl">
-            <h1 className="font-display text-4xl sm:text-5xl font-medium text-zinc-100 tracking-tight leading-[1.08] text-balance">
+            <h1 className="font-display text-3xl sm:text-5xl font-medium text-zinc-100 tracking-tight leading-[1.1] text-balance">
               Every blink, preserved in light and characters.
             </h1>
-            <p className="text-sm text-zinc-400 mt-3 leading-relaxed max-w-xl">
+            <p className="text-xs sm:text-sm text-zinc-400 mt-2.5 sm:mt-3 leading-relaxed max-w-xl">
               Frame-by-frame colourful ASCII transformation built directly from the untouched source
               footage. Switch colour palettes, compare original pixels, or play the full romantic cut.
             </p>
@@ -717,7 +559,7 @@ export default function App() {
             <button
               type="button"
               onClick={handlePlayCinema}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-zinc-100 hover:bg-white text-black text-sm font-medium transition-colors whitespace-nowrap cursor-pointer"
+              className="w-full sm:w-auto min-h-[46px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-zinc-100 hover:bg-white active:scale-[0.98] text-black text-sm font-medium transition-all whitespace-nowrap cursor-pointer"
             >
               <Clapperboard className="w-4 h-4" />
               Play Full Cinema
@@ -730,32 +572,33 @@ export default function App() {
           {/* Stage Column */}
           <div className="flex flex-col gap-4 min-w-0">
             {/* View Mode Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-zinc-950 border border-zinc-800/80">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
+              <div className="grid grid-cols-4 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-zinc-950 border border-zinc-800/80 w-full sm:w-auto">
                 {(
                   [
-                    { id: 'ascii', label: 'ASCII' },
-                    { id: 'split', label: 'Split Wipe' },
-                    { id: 'side-by-side', label: 'Side by Side' },
-                    { id: 'original', label: 'Original' },
-                  ] as Array<{ id: ViewMode; label: string }>
+                    { id: 'ascii', label: 'ASCII', shortLabel: 'ASCII' },
+                    { id: 'split', label: 'Split Wipe', shortLabel: 'Split' },
+                    { id: 'side-by-side', label: 'Side by Side', shortLabel: 'Compare' },
+                    { id: 'original', label: 'Original', shortLabel: 'Source' },
+                  ] as Array<{ id: ViewMode; label: string; shortLabel: string }>
                 ).map((tab) => (
                   <button
                     key={tab.id}
                     type="button"
                     onClick={() => setViewMode(tab.id)}
-                    className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`min-h-[42px] sm:min-h-0 px-2 sm:px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       viewMode === tab.id
                         ? 'bg-zinc-800 text-zinc-100'
                         : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    {tab.label}
+                    <span className="sm:hidden">{tab.shortLabel}</span>
+                    <span className="hidden sm:inline">{tab.label}</span>
                   </button>
                 ))}
               </div>
 
-              <div className="flex items-center gap-2 text-xs text-zinc-500 font-mono-code">
+              <div className="flex items-center justify-center sm:justify-end gap-2 text-[11px] sm:text-xs text-zinc-500 font-mono-code">
                 <span>{gridInfo.cols}×{gridInfo.rows} grid</span>
                 <span aria-hidden="true">·</span>
                 <span>{videoMeta.width}×{videoMeta.height} src</span>
@@ -766,7 +609,7 @@ export default function App() {
 
             {/* Pure Black Canvas Stage */}
             <div
-              className={`grid gap-4 ${
+              className={`grid gap-3 sm:gap-4 ${
                 viewMode === 'side-by-side' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'
               }`}
             >
@@ -779,7 +622,7 @@ export default function App() {
                     playsInline
                     className="w-full h-full object-contain"
                   />
-                  <span className="absolute bottom-3 left-3 text-[11px] font-medium text-zinc-300 bg-black/75 px-2.5 py-1 rounded-md">
+                  <span className="absolute bottom-2.5 left-2.5 text-[11px] font-medium text-zinc-300 bg-black/75 px-2.5 py-1 rounded-md">
                     Original Video
                   </span>
                 </div>
@@ -796,7 +639,7 @@ export default function App() {
                 className={`relative bg-black rounded-2xl overflow-hidden border border-zinc-800/80 ${
                   viewMode === 'side-by-side'
                     ? 'aspect-[16/9] md:aspect-[2.16/1]'
-                    : 'aspect-[16/9] sm:aspect-[19/9] lg:aspect-[2.16/1] min-h-[300px]'
+                    : 'aspect-[16/10] sm:aspect-[19/9] lg:aspect-[2.16/1] lg:min-h-[300px]'
                 } ${viewMode === 'split' ? 'cursor-ew-resize select-none touch-none' : ''}`}
               >
                 <canvas
@@ -842,9 +685,9 @@ export default function App() {
             </div>
 
             {/* Playback Transport Bar */}
-            <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/90 px-4 py-3.5 flex flex-col gap-3">
-              <div className="flex items-center gap-3">
-                <span className="font-mono-code text-xs text-zinc-400 w-10 text-right shrink-0">
+            <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/90 px-3.5 sm:px-4 py-3 sm:py-3.5 flex flex-col gap-2.5 sm:gap-3">
+              <div className="flex items-center gap-2.5 sm:gap-3 min-h-[32px]">
+                <span className="font-mono-code text-[11px] sm:text-xs text-zinc-400 w-9 sm:w-10 text-right shrink-0">
                   {formatTime(currentTime)}
                 </span>
                 <input
@@ -857,46 +700,52 @@ export default function App() {
                   onChange={(e) => handleSeek(parseFloat(e.target.value))}
                   aria-label="Seek video timeline"
                 />
-                <span className="font-mono-code text-xs text-zinc-400 w-10 shrink-0">
+                <span className="font-mono-code text-[11px] sm:text-xs text-zinc-400 w-9 sm:w-10 shrink-0">
                   {formatTime(videoMeta.duration || 16.25)}
                 </span>
               </div>
 
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 sm:gap-4">
+                <div className="flex items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
                     onClick={handlePlayPause}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-4 sm:px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 active:scale-[0.97] text-xs font-medium text-zinc-100 transition-all cursor-pointer whitespace-nowrap"
                   >
-                    {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    {isPlaying ? 'Pause' : 'Play'}
+                    {isPlaying ? <Pause className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> : <Play className="w-4 h-4 sm:w-3.5 sm:h-3.5" />}
+                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleReplay}
                     title="Replay from start"
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-zinc-900 text-xs text-zinc-300 hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+                    aria-label="Replay from start"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 px-2.5 sm:px-3 py-2 rounded-xl hover:bg-zinc-900 active:scale-[0.97] text-xs text-zinc-300 hover:text-zinc-100 transition-all cursor-pointer whitespace-nowrap"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Replay
+                    <RotateCcw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    <span className="hidden sm:inline">Replay</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleToggleMute}
                     title={isMuted ? 'Unmute original audio' : 'Mute audio'}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-zinc-900 text-xs text-zinc-300 hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+                    aria-label={isMuted ? 'Unmute original audio' : 'Mute audio'}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 px-2.5 sm:px-3 py-2 rounded-xl hover:bg-zinc-900 active:scale-[0.97] text-xs text-zinc-300 hover:text-zinc-100 transition-all cursor-pointer whitespace-nowrap"
                   >
-                    {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5 text-rose-400" />}
-                    {isMuted ? 'Muted' : 'Audio On'}
+                    {isMuted ? (
+                      <VolumeX className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-rose-400" />
+                    )}
+                    <span className="hidden sm:inline">{isMuted ? 'Muted' : 'Audio On'}</span>
                   </button>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2 sm:gap-3">
                   {cinemaPhase !== 'idle' && (
-                    <span className="text-xs text-rose-400 hidden sm:inline">
+                    <span className="text-xs text-rose-400">
                       {cinemaPhase === 'intro'
                         ? 'Intro'
                         : cinemaPhase === 'video'
@@ -908,10 +757,11 @@ export default function App() {
                     type="button"
                     onClick={handleToggleFullscreen}
                     title="Fullscreen cinema view"
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-zinc-900 text-xs text-zinc-300 hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+                    aria-label="Fullscreen cinema view"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 px-2.5 sm:px-3 py-2 rounded-xl hover:bg-zinc-900 active:scale-[0.97] text-xs text-zinc-300 hover:text-zinc-100 transition-all cursor-pointer whitespace-nowrap"
                   >
-                    <Maximize2 className="w-3.5 h-3.5" />
-                    Fullscreen
+                    <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    <span className="hidden sm:inline">Fullscreen</span>
                   </button>
                 </div>
               </div>
@@ -929,26 +779,28 @@ export default function App() {
         </section>
 
         {/* Verified Source Video Technical Specs */}
-        <section id="specs" className="py-20 mt-10 border-t border-zinc-900">
-          <div className="max-w-2xl mb-10">
+        <section id="specs" className="py-12 sm:py-20 mt-6 sm:mt-10 border-t border-zinc-900 scroll-mt-16">
+          <div className="max-w-2xl mb-7 sm:mb-10">
             <p className="text-xs text-rose-400 font-medium mb-2">Stage 1 Inspection</p>
-            <h2 className="font-display text-3xl sm:text-4xl font-medium text-zinc-100 leading-tight text-balance">
+            <h2 className="font-display text-2xl sm:text-4xl font-medium text-zinc-100 leading-tight text-balance">
               Untouched Original Footage Metadata
             </h2>
-            <p className="text-sm text-zinc-400 mt-3 leading-relaxed">
+            <p className="text-sm text-zinc-400 mt-2.5 sm:mt-3 leading-relaxed">
               Every frame rendered in this studio and in the Python exporter comes directly from your
               original uploaded video—no AI eye synthesis, no altered expressions, no cropped details.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 border-t border-zinc-800/80">
+          <div className="grid grid-cols-2 lg:grid-cols-4 border-t border-zinc-800/80 gap-x-4">
             {VERIFIED_STREAM_SPECS.map((item) => (
               <div
                 key={item.label}
-                className="py-5 pr-6 border-b border-zinc-800/80"
+                className="py-4 sm:py-5 pr-2 sm:pr-6 border-b border-zinc-800/80 min-w-0"
               >
-                <div className="text-xs text-zinc-500">{item.label}</div>
-                <div className="font-mono-code text-sm text-zinc-100 mt-1.5">{item.value}</div>
+                <div className="text-[11px] sm:text-xs text-zinc-500">{item.label}</div>
+                <div className="font-mono-code text-xs sm:text-sm text-zinc-100 mt-1 sm:mt-1.5 break-words">
+                  {item.value}
+                </div>
               </div>
             ))}
           </div>
@@ -958,12 +810,64 @@ export default function App() {
         <PythonExplorer />
       </main>
 
-      <footer className="border-t border-zinc-900 py-8">
-        <div className="max-w-[1380px] mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
+      <footer className="border-t border-zinc-900 py-8 pb-24 md:pb-8">
+        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2 sm:gap-4 text-xs text-zinc-500">
           <span className="font-display text-base text-zinc-300">Her Eyes</span>
           <span>Made with love, just for you.</span>
         </div>
       </footer>
+
+      {/* Mobile Bottom Thumb Navigation (compact 52px bar, <=15% total sticky height) */}
+      <nav
+        aria-label="Primary mobile navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-zinc-800/90 bg-black/92 backdrop-blur-md pb-safe"
+      >
+        <div className="grid grid-cols-4 h-[52px]">
+          <a
+            href="#studio"
+            onClick={() => setActiveMobileTab('studio')}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium active:bg-zinc-900/60 transition-colors ${
+              activeMobileTab === 'studio' ? 'text-rose-400' : 'text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            <Sparkles className="w-[18px] h-[18px]" />
+            <span>Studio</span>
+          </a>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveMobileTab('cinema');
+              handlePlayCinema();
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium active:bg-zinc-900/60 transition-colors cursor-pointer ${
+              activeMobileTab === 'cinema' ? 'text-rose-400' : 'text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            <Clapperboard className="w-[18px] h-[18px]" />
+            <span>Cinema</span>
+          </button>
+          <a
+            href="#python-code"
+            onClick={() => setActiveMobileTab('code')}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium active:bg-zinc-900/60 transition-colors ${
+              activeMobileTab === 'code' ? 'text-rose-400' : 'text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            <Code2 className="w-[18px] h-[18px]" />
+            <span>Code</span>
+          </a>
+          <a
+            href="#specs"
+            onClick={() => setActiveMobileTab('specs')}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium active:bg-zinc-900/60 transition-colors ${
+              activeMobileTab === 'specs' ? 'text-rose-400' : 'text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            <Info className="w-[18px] h-[18px]" />
+            <span>Specs</span>
+          </a>
+        </div>
+      </nav>
 
       <ExportModal
         open={exportModalOpen}
@@ -976,8 +880,15 @@ export default function App() {
         progress={exportProgress}
         statusText={exportStatus}
         errorText={exportError}
+        result={exportResult}
         onStartExport={handleStartExport}
         onCancelExport={handleCancelExport}
+        onResetResult={() => {
+          setExportResult(null);
+          setExportError(null);
+          setExportProgress(0);
+          setExportStatus('Ready');
+        }}
       />
     </div>
   );

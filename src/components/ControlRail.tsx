@@ -1,5 +1,5 @@
-import React from 'react';
-import { RotateCcw, Upload } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronDown, ChevronUp, RotateCcw, Upload } from 'lucide-react';
 import { AsciiSettings, ColourMode, ExportPreset, PaletteKey } from '../types/studio';
 import { ASCII_PALETTES, COLOUR_MODES } from '../utils/videoSpecs';
 
@@ -23,20 +23,23 @@ interface SliderRowProps {
 
 function SliderRow({ label, value, min, max, step, displayValue, onChange }: SliderRowProps) {
   return (
-    <div className="space-y-2">
+    <div className="space-y-1">
       <div className="flex items-center justify-between text-xs">
         <span className="text-zinc-300 font-medium">{label}</span>
         <span className="font-mono-code text-rose-400">{displayValue}</span>
       </div>
-      <input
-        type="range"
-        className="studio-range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(e) => onChange(parseFloat(e.target.value))}
-      />
+      <div className="min-h-[38px] md:min-h-[26px] flex items-center">
+        <input
+          type="range"
+          className="studio-range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          onChange={(e) => onChange(parseFloat(e.target.value))}
+          aria-label={label}
+        />
+      </div>
     </div>
   );
 }
@@ -49,10 +52,11 @@ export function ControlRail({
   fileName,
 }: ControlRailProps) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const [slidersExpanded, setSlidersExpanded] = useState(true);
 
   return (
-    <aside className="bg-zinc-950/90 border border-zinc-800/80 rounded-2xl p-6 flex flex-col gap-6">
-      <div className="flex items-start justify-between gap-4 pb-5 border-b border-zinc-800/70">
+    <aside className="bg-zinc-950/90 border border-zinc-800/80 rounded-2xl p-4 sm:p-6 flex flex-col gap-5 sm:gap-6">
+      <div className="flex items-start justify-between gap-3 pb-4 border-b border-zinc-800/70">
         <div className="min-w-0">
           <h2 className="font-display text-2xl font-medium text-zinc-100 leading-tight">
             Grade &amp; Render
@@ -65,7 +69,7 @@ export function ControlRail({
           type="button"
           onClick={onReset}
           title="Reset controls to default"
-          className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-100 transition-colors py-1.5 px-2.5 rounded-lg hover:bg-zinc-900 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-100 active:scale-[0.98] transition-all min-h-[44px] sm:min-h-0 px-3 sm:px-2.5 sm:py-1.5 rounded-xl sm:rounded-lg hover:bg-zinc-900 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <RotateCcw className="w-3.5 h-3.5" />
           Reset
@@ -88,7 +92,7 @@ export function ControlRail({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="w-full py-2.5 px-4 rounded-xl border border-zinc-700/80 bg-zinc-900/70 hover:bg-zinc-800/90 text-sm font-medium text-zinc-100 inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+          className="w-full min-h-[48px] sm:min-h-0 py-2.5 px-4 rounded-xl border border-zinc-700/80 bg-zinc-900/70 hover:bg-zinc-800/90 active:scale-[0.99] text-sm font-medium text-zinc-100 inline-flex items-center justify-center gap-2 transition-all whitespace-nowrap cursor-pointer"
         >
           <Upload className="w-4 h-4 text-rose-400" />
           Replace Source Video
@@ -96,14 +100,14 @@ export function ControlRail({
       </div>
 
       {/* Colour Mode */}
-      <div className="space-y-3">
+      <div className="space-y-2.5">
         <div className="flex items-center justify-between">
           <span className="text-xs font-medium text-zinc-300">Colour Mode</span>
           <span className="text-xs text-zinc-500">
             {COLOUR_MODES.find((m) => m.id === settings.colourMode)?.label}
           </span>
         </div>
-        <div className="grid grid-cols-5 gap-2">
+        <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
           {COLOUR_MODES.map((mode) => {
             const active = settings.colourMode === mode.id;
             return (
@@ -112,17 +116,19 @@ export function ControlRail({
                 type="button"
                 onClick={() => onChange({ colourMode: mode.id as ColourMode })}
                 title={mode.note}
-                className={`group flex flex-col items-center gap-1.5 py-2 px-1 rounded-xl border transition-all cursor-pointer ${
+                className={`group flex flex-col items-center justify-center gap-1.5 min-h-[60px] sm:min-h-0 py-2 px-1 rounded-xl border transition-all cursor-pointer active:scale-[0.96] ${
                   active
                     ? 'border-rose-500/80 bg-zinc-900 text-zinc-100'
                     : 'border-zinc-800/80 bg-black/40 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
                 }`}
               >
                 <span
-                  className="w-5 h-5 rounded-full border border-white/20 transition-transform group-hover:scale-110"
+                  className="w-5 h-5 rounded-full border border-white/20 transition-transform group-hover:scale-110 shrink-0"
                   style={{ background: mode.swatch }}
                 />
-                <span className="text-[11px] font-medium whitespace-nowrap">{mode.label}</span>
+                <span className="text-[11px] font-medium whitespace-nowrap max-w-full truncate">
+                  {mode.label}
+                </span>
               </button>
             );
           })}
@@ -138,7 +144,7 @@ export function ControlRail({
           id="palette-select"
           value={settings.paletteKey}
           onChange={(e) => onChange({ paletteKey: e.target.value as PaletteKey })}
-          className="w-full rounded-xl bg-black border border-zinc-800 text-sm text-zinc-100 px-3 py-2.5 focus:outline-none focus:border-rose-500/80 cursor-pointer"
+          className="w-full min-h-[46px] sm:min-h-0 rounded-xl bg-black border border-zinc-800 text-sm text-zinc-100 px-3 py-2.5 focus:outline-none focus:border-rose-500/80 cursor-pointer"
         >
           {(Object.keys(ASCII_PALETTES) as PaletteKey[]).map((key) => (
             <option key={key} value={key} className="bg-zinc-950 text-zinc-100">
@@ -151,8 +157,27 @@ export function ControlRail({
         </p>
       </div>
 
+      {/* Collapsible toggle on mobile / tablet for fine sliders */}
+      <button
+        type="button"
+        onClick={() => setSlidersExpanded((v) => !v)}
+        className="xl:hidden flex items-center justify-between w-full min-h-[44px] px-1 pt-3 border-t border-zinc-800/70 text-xs font-medium text-zinc-200 cursor-pointer"
+        aria-expanded={slidersExpanded}
+      >
+        <span>Fine Tuning Sliders</span>
+        {slidersExpanded ? (
+          <ChevronUp className="w-4 h-4 text-zinc-400" />
+        ) : (
+          <ChevronDown className="w-4 h-4 text-zinc-400" />
+        )}
+      </button>
+
       {/* Sliders */}
-      <div className="space-y-4 pt-2 border-t border-zinc-800/70">
+      <div
+        className={`${
+          slidersExpanded ? 'block' : 'hidden xl:block'
+        } space-y-2.5 sm:space-y-3 pt-1 xl:pt-2 xl:border-t xl:border-zinc-800/70`}
+      >
         <SliderRow
           label="ASCII Resolution"
           value={settings.columns}
@@ -228,16 +253,16 @@ export function ControlRail({
       </div>
 
       {/* Cinema & Export options */}
-      <div className="space-y-3 pt-4 border-t border-zinc-800/70">
-        <div className="flex items-center justify-between text-xs">
+      <div className="space-y-2 pt-4 border-t border-zinc-800/70">
+        <div className="flex items-center justify-between gap-3 text-xs pb-1">
           <span className="text-zinc-300 font-medium">Export Resolution</span>
-          <div className="flex items-center gap-1 p-0.5 bg-black rounded-lg border border-zinc-800">
+          <div className="flex items-center gap-1 p-1 bg-black rounded-xl border border-zinc-800">
             {(['720p', '1080p'] as ExportPreset[]).map((preset) => (
               <button
                 key={preset}
                 type="button"
                 onClick={() => onChange({ exportPreset: preset })}
-                className={`px-2.5 py-1 text-xs rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                className={`min-h-[36px] sm:min-h-0 px-3 sm:px-2.5 py-1 text-xs rounded-lg sm:rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                   settings.exportPreset === preset
                     ? 'bg-zinc-800 text-zinc-100 font-medium'
                     : 'text-zinc-500 hover:text-zinc-300'
@@ -249,23 +274,23 @@ export function ControlRail({
           </div>
         </div>
 
-        <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer py-1">
+        <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer min-h-[44px] sm:min-h-[34px]">
           <span>Include Romantic Intro</span>
           <input
             type="checkbox"
             checked={settings.showIntro}
             onChange={(e) => onChange({ showIntro: e.target.checked })}
-            className="w-4 h-4 accent-rose-500 rounded cursor-pointer"
+            className="w-5 h-5 sm:w-4 sm:h-4 accent-rose-500 rounded cursor-pointer"
           />
         </label>
 
-        <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer py-1">
+        <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer min-h-[44px] sm:min-h-[34px]">
           <span>Include Romantic Outro</span>
           <input
             type="checkbox"
             checked={settings.showOutro}
             onChange={(e) => onChange({ showOutro: e.target.checked })}
-            className="w-4 h-4 accent-rose-500 rounded cursor-pointer"
+            className="w-5 h-5 sm:w-4 sm:h-4 accent-rose-500 rounded cursor-pointer"
           />
         </label>
       </div>
