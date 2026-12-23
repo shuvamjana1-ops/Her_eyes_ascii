@@ -1,0 +1,6 @@
+{
+  "name": "Her Eyes — ASCII Cinema Studio",
+  "description": "Transform original eye videos frame by frame into colourful, glowing ASCII cinema art with live controls, romantic intro/outro playback, MP4 export, and the complete HER_EYES Python desktop project.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
